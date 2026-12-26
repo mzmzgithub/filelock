@@ -23,6 +23,7 @@ from filelock._filesystem import (
     exchange_supported,
     foreign_owner,
     pin_inode,
+    raise_on_not_writable_file,
 )
 from filelock._identity import host_name, owner_is_stale
 from filelock._soft import (
@@ -263,8 +264,13 @@ class MarkerRecovery(MarkerPublication):
             return
         with suppress(OSError), pin_inode(self._lock_path) as pinned:
             content, marker = read_lock_file(self._lock_path)
-            if pinned not in {None, marker.st_ino} or time.time() - marker.st_mtime < lifetime:
+            if (
+                pinned not in {None, marker.st_ino}
+                or content == STRICT_SOFT_SENTINEL_RECORD
+                or time.time() - marker.st_mtime < lifetime
+            ):
                 return
+            raise_on_not_writable_file(self._lock_path)
             holder = self._recorded_holder(content)
             self._take_over(marker, None if holder is None else holder[0])
 
