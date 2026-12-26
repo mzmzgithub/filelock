@@ -5,19 +5,20 @@ import socket
 import sys
 import time
 from inspect import iscoroutinefunction
+from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import pytest
 
-from filelock import AsyncFileLock, AsyncSoftFileLock, FileLock, SoftFileLock, Timeout
+from filelock import AsyncFileLock, AsyncSoftFileLock, FileLock, SoftFileLock, StrictSoftFileLock, Timeout
 from filelock._core import override
 from filelock._filesystem import exchange_names, exchange_supported
-from tests.capability_marks import NEEDS_FORK, NEEDS_STALE_RECLAIM
+from filelock._soft import STRICT_SOFT_SENTINEL_RECORD
+from tests.capability_marks import NEEDS_FILE_PERMISSIONS, NEEDS_FORK, NEEDS_STALE_RECLAIM
 from tests.core.fork_probes import NEEDS_SETTRACE_SAFE_AUDIT_HOOKS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     from pytest_mock import MockerFixture, MockType
 
@@ -333,3 +334,82 @@ def expired_marker(tmp_path: Path) -> Path:  # pragma: win32 no cover
     lock_path.touch()
     os.utime(lock_path, (0, 0))
     return lock_path
+
+
+def test_expired_soft_lock_preserves_strict_sentinel(tmp_path: Path) -> None:
+    lock_path = tmp_path / "strict.lock"
+    sentinel_bytes = STRICT_SOFT_SENTINEL_RECORD.encode("utf-8")
+    lock_path.write_bytes(sentinel_bytes)
+    os.utime(lock_path, (0, 0))
+
+    with pytest.raises(Timeout):
+        SoftFileLock(lock_path, lifetime=0.1, timeout=0).acquire()
+
+    assert lock_path.read_bytes() == sentinel_bytes
+
+
+@pytest.mark.asyncio
+async def test_async_expired_soft_lock_preserves_strict_sentinel(tmp_path: Path) -> None:
+    lock_path = tmp_path / "strict.lock"
+    sentinel_bytes = STRICT_SOFT_SENTINEL_RECORD.encode("utf-8")
+    lock_path.write_bytes(sentinel_bytes)
+    os.utime(lock_path, (0, 0))
+
+    with pytest.raises(Timeout):
+        await AsyncSoftFileLock(lock_path, lifetime=0.1, timeout=0).acquire()
+
+    assert lock_path.read_bytes() == sentinel_bytes
+
+
+@pytest.mark.requires_hard_links  # pragma: needs hard-link
+def test_expired_soft_lock_does_not_overlap_live_strict_lock(tmp_path: Path) -> None:
+    lock_path = tmp_path / "strict.lock"
+    with StrictSoftFileLock(lock_path) as strict:
+        os.utime(lock_path, (0, 0))
+        with pytest.raises(Timeout):
+            SoftFileLock(lock_path, lifetime=0.1, timeout=0).acquire()
+        assert strict.is_locked
+        assert lock_path.read_bytes() == STRICT_SOFT_SENTINEL_RECORD.encode("utf-8")
+
+
+@NEEDS_FILE_PERMISSIONS  # pragma: needs file-permissions
+def test_expired_soft_lock_rejects_readonly_file(tmp_path: Path) -> None:
+    lock_path = tmp_path / "readonly.lock"
+    lock_path.write_text("protected\n", encoding="utf-8")
+    lock_path.chmod(0o444)
+    try:
+        os.utime(lock_path, (0, 0))
+        with pytest.raises(PermissionError):
+            SoftFileLock(lock_path, lifetime=0.1, timeout=0).acquire()
+        assert lock_path.read_text(encoding="utf-8") == "protected\n"
+    finally:
+        lock_path.chmod(0o644)
+
+
+def test_expired_soft_lock_rejects_directory_without_moving_it(tmp_path: Path, mocker: MockerFixture) -> None:
+    lock_path = tmp_path / "a_dir"
+    lock_path.mkdir()
+    (lock_path / "keep").write_text("ok", encoding="utf-8")
+    os.utime(lock_path, (0, 0))
+    exchange = mocker.patch(
+        "filelock._soft._exclusive._recovery.exchange_names",
+        side_effect=AssertionError("directory must not be exchanged"),
+        autospec=True,
+    )
+    rename = mocker.patch.object(
+        Path,
+        "rename",
+        side_effect=AssertionError("directory must not be renamed"),
+        autospec=True,
+    )
+    expected = PermissionError if sys.platform == "win32" else IsADirectoryError
+
+    with pytest.raises(expected):
+        SoftFileLock(lock_path, lifetime=0.1, timeout=0).acquire()
+
+    assert (
+        exchange.call_count,
+        rename.call_count,
+        lock_path.is_dir(),
+        (lock_path / "keep").read_text(encoding="utf-8"),
+    ) == (0, 0, True, "ok")
